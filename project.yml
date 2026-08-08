@@ -1,0 +1,355 @@
+name: WPS
+options:
+  bundleIdPrefix: org.wps
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    # Ad-hoc signing ("-") so a fresh `git clone` builds on any Mac with no
+    # Apple Developer account and no configuration. The trade-off is that an
+    # ad-hoc signature changes on every build, so macOS treats each rebuild as
+    # a new app and re-prompts for Keychain access on anything stored there
+    # (only the optional Frontier-model API keys, in this build).
+    #
+    # To sign with a stable identity instead, replace the two lines below with
+    # your own — the app then keeps its Keychain grants across rebuilds:
+    #
+    #     CODE_SIGN_IDENTITY: "Apple Development"
+    #     DEVELOPMENT_TEAM: YOURTEAMID
+    #
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    DEAD_CODE_STRIPPING: "YES"
+
+targets:
+  WPSKit:
+    type: framework
+    platform: macOS
+    sources:
+      - WPSKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.wps.WPSKit
+        DYLIB_INSTALL_NAME_BASE: "@rpath"
+        SKIP_INSTALL: "YES"
+    info:
+      path: Support/WPSKit-Info.plist
+      properties: {}
+    dependencies:
+      - sdk: libsqlite3.tbd
+
+  FileSystemProvider:
+    type: bundle
+    platform: macOS
+    sources:
+      - Providers/FileSystemProvider
+    settings:
+      base:
+        PRODUCT_NAME: FileSystem
+        PRODUCT_MODULE_NAME: FileSystemProvider
+        WRAPPER_EXTENSION: wpsprovider
+        PRODUCT_BUNDLE_IDENTIFIER: org.wps.provider.filesystem
+        SKIP_INSTALL: "YES"
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks @loader_path/../../../../Frameworks"
+    info:
+      path: Support/FileSystemProvider-Info.plist
+      properties:
+        NSPrincipalClass: FileSystemProvider.FileSystemPlugin
+        WPSProviderID: org.wps.provider.filesystem
+        WPSProviderDisplayName: File System
+        WPSProviderURISchemes: [file]
+        WPSProviderAPIVersion: 9
+    dependencies:
+      - target: WPSKit
+        embed: false
+
+  WPS:
+    type: application
+    platform: macOS
+    sources:
+      - WPS
+      # The WarpCenter component, hosted inside the shell. The drawn component
+      # files are shared with the standalone target, so the strip and its menu
+      # cannot drift into two looks; what differs is only which
+      # `WarpCenterDataSource` is passed in. Listed file by file rather than as
+      # a directory: `main.swift` is another `NSApplication` entry point, and
+      # `WarpCenterStandaloneSource.swift` is the standalone app's data source
+      # (the shell has `WarpCenterWorkspaceSource`) — neither is compiled here.
+      - WarpCenter/WarpCenterModel.swift
+      - WarpCenter/WarpCenterMenu.swift
+      - WarpCenter/WarpCenterPanel.swift
+      - WarpCenter/WarpCenterReveal.swift
+      # `OS2Warp.png` needs no entry — the shared `icons/` directory below
+      # already carries it into this bundle's resources.
+      - path: icons
+        buildPhase: resources
+      - path: WPS/LLM/Resources/local_llm_helper.py
+        buildPhase: resources
+      - path: WPS/LLM/Resources/llm-requirements.txt
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.wps.app
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+    info:
+      path: Support/WPS-Info.plist
+      properties:
+        CFBundleName: WPS
+        CFBundleDisplayName: WPS
+        CFBundleIconFile: WPS.icns
+        NSPrincipalClass: NSApplication
+        NSHighResolutionCapable: true
+        LSApplicationCategoryType: public.app-category.utilities
+    dependencies:
+      - target: WPSKit
+        embed: true
+        codeSign: true
+      - target: FileSystemProvider
+        link: false
+        embed: false
+    postBuildScripts:
+      - name: Embed Provider Plugins
+        basedOnDependencyAnalysis: false
+        script: |
+          # Only bundles that rsync actually changed are re-signed, so an
+          # unchanged build does no signing work at all.
+          PLUGINS_DIR="${TARGET_BUILD_DIR}/${PLUGINS_FOLDER_PATH}"
+          mkdir -p "$PLUGINS_DIR"
+          # Use the same identity Xcode resolved for the app so all nested code
+          # shares one stable signature (falls back to ad-hoc if unsigned).
+          SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+          for BUNDLE in FileSystem; do
+            # **Never pipe rsync into a command that stops reading early.** This
+            # line used to end `| head -1`: head exits after one line, closes the
+            # pipe, and rsync dies of SIGPIPE **part-way through the copy** —
+            # leaving a silently truncated bundle. `wc -l` consumes the whole
+            # stream, so rsync always runs to completion, and the "did anything
+            # change?" test is unchanged.
+            CHANGED=$(rsync -a --delete --itemize-changes "${BUILT_PRODUCTS_DIR}/${BUNDLE}.wpsprovider" "$PLUGINS_DIR/" | wc -l)
+            if [ "$CHANGED" -gt 0 ]; then
+              codesign --force --timestamp=none --sign "$SIGN_ID" "$PLUGINS_DIR/${BUNDLE}.wpsprovider"
+            fi
+          done
+    scheme:
+      testTargets:
+        - WPSTests
+
+  # The WarpCenter prototype: a standalone app so the strip can be built and
+  # run without building WPSKit or the provider. It deliberately depends on
+  # nothing — its desktop listing is a plain `FileManager` read, never the kit,
+  # because `WPSRuntime.contents(of:)` writes into the live INI store and a
+  # second process must not do that.
+  WarpCenter:
+    type: application
+    platform: macOS
+    sources:
+      - path: WarpCenter
+        excludes:
+          - "*.md"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.wps.warpcenter
+    info:
+      path: Support/WarpCenter-Info.plist
+      properties:
+        CFBundleName: WarpCenter
+        NSPrincipalClass: NSApplication
+        NSHighResolutionCapable: true
+        LSUIElement: true
+    scheme: {}
+
+  WPSTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - WPSTests
+      - WPS/UI/ContainerWindow/ExternalDropPasteboard.swift
+      - WPS/UI/ContainerWindow/FilePromiseTransfer.swift
+      - WPS/UI/ContainerWindow/IconGridLayout.swift
+      # The pure prefix/timeout half of type-ahead selection, shared by the
+      # icon and Details views.
+      - WPS/UI/ContainerWindow/TypeAheadMatcher.swift
+      # Which command the Delete key performs, shared by the icon and Details
+      # views: an opted-in provider command only, never a shell delete verb.
+      - WPS/UI/ContainerWindow/DeleteKeyBinding.swift
+      # The anchor/cursor index math behind Shift-click and Shift-arrow range
+      # selection, so the pointer and the keyboard extend the same range.
+      - WPS/UI/ContainerWindow/ListSelectionRange.swift
+      # The composition rule for the right-click "Open" area: which shape
+      # applies (Open As / Open ▸ variants / plain Open) and how a container's
+      # open variants merge into its Open As submenu.
+      - WPS/UI/ContainerWindow/OpenAsMenu.swift
+      # What a drag out of a container view carries (the whole selection, not
+      # just the pressed row) and how a destination reads every object URI off
+      # a multi-item drag pasteboard.
+      - WPS/UI/ContainerWindow/ObjectDragSelection.swift
+      # The pure predicate half of ⌘F Find: the glob-within-substring pattern,
+      # the inclusive whole-day date range, and the numeric/byte-size bound
+      # parsing — plus the bar's two pure model types (`FindField`/`FindSeed`),
+      # so the by-kind field derivation that gives a `.date` column a range
+      # filter for free is pinned. The bar and the reduce are view code and are
+      # verified by hand.
+      - WPS/UI/ContainerWindow/FindFilter.swift
+      # The pure column model of the Details view: the universal column
+      # vocabulary and its per-case kind, the value resolution straight off
+      # `WPObject`, the persisted-layout resolution, and the container-aware
+      # default set and default sort. The two panes, the header menus and the
+      # divider are view code and are owner-verified.
+      - WPS/UI/ContainerWindow/DetailsListColumns.swift
+      # The pure half of the Mail View thread scope: what is in scope, whether
+      # a settled selection establishes one, how local and foreign members
+      # union, and the bar's count phrase.
+      - WPS/UI/ContainerWindow/RelationScope.swift
+      # The dependency-free half of the tag-grouping model: payload migration,
+      # the `wpstag` identity grammar, bucketing, plurals.
+      - WPS/ShellObjects/WPTagGrouping.swift
+      # The dependency-free half of Search Folders: the stored payload, the
+      # `wpssearch` group identity grammar, and the per-provider dispatch
+      # planning rules. The engine's own network dispatch and the notebook
+      # pages are owner-verified.
+      - WPS/ShellObjects/WPSavedSearchModel.swift
+      # The dependency-free half of tag suggestion rules: the rule model,
+      # matching semantics, and the evaluator, which reads a subject only
+      # through `detailsValue` / `addressPills` and a member only through its
+      # snapshot's text values.
+      - WPS/ShellObjects/WPTagRules.swift
+      # The dependency-free half of pane routing: which provider may contribute
+      # panes for a homogeneous group, and what a split pane is shown for a
+      # given (possibly shadow) selection.
+      - WPS/UI/ContainerWindow/ContainerPaneRouting.swift
+      # The dependency-free half of the Tag Timeline view: the event-date rule,
+      # participant/chip identity, shape assignment, the filter matrix, the axis
+      # mapping, calendar tick generation and pixel-bucket stacking. The canvas,
+      # the chip panels and the preview card are view code and are
+      # owner-verified.
+      - WPS/UI/ContainerWindow/TimelineLayout.swift
+      # Where a properties notebook opens: the object's own saved frame healed
+      # to the minimum size, or the default position cascaded.
+      - WPS/UI/Notebook/NotebookWindowGeometry.swift
+      # The pure open-request rule: one window per (container, displayed view),
+      # so "Open As" raises the matching window or opens an additional one and
+      # several views of one container can coexist on screen.
+      - WPS/UI/ContainerWindow/ContainerWindowRouting.swift
+      # The pure half of the LLM detection framework: the rule model and its
+      # `detections.json` store, the prompt envelope, verdict parsing, content
+      # reduction, and the whole engine pass lifecycle (busy-skip,
+      # completed-only caching, revision invalidation) driven through a mock
+      # `DetectionInferring`. The panel, its split view and the notebook page
+      # are view code and are owner-verified.
+      - WPS/Detections/DetectionRule.swift
+      - WPS/Detections/DetectionContract.swift
+      - WPS/Detections/DetectionEngine.swift
+      # The pure half of the Scheduling Window: slot resolution (date forms,
+      # the timezone table, assumed end/timezone, the sanity window vs the
+      # message's own date), account discovery filtering, the covering
+      # interval, the half-open overlap rule and the everything-blocks verdict.
+      - WPS/Detections/DetectionSlotResolver.swift
+      - WPS/Scheduling/SchedulingAvailability.swift
+      # The pure decision half of the right-click Tag submenu: the per-tag
+      # checkmark across a multi-selection, whether a click applies or removes,
+      # and which selected objects may be tagged at all.
+      - WPS/UI/ContainerWindow/TagMenuModel.swift
+      # The tag object and its service, so the colour write is covered where it
+      # matters: no `lastUsedAt` bump, and the snapshot deletion that a colour
+      # change depends on. These three files reach only the kit, deliberately —
+      # `ShellObjectProvider` and the LLM stack stay out.
+      - WPS/ShellObjects/ShellIdentity.swift
+      - WPS/ShellObjects/WPTag.swift
+      # The by-type group object, so the Timeline's routing rule can be tested
+      # against the container it must *not* answer for.
+      - WPS/ShellObjects/WPTagGroup.swift
+      - WPS/ShellObjects/WPTagService.swift
+      # The shell-owned half of the object-drop decision: which drops the shell
+      # performs itself (tag, shadow, move) and which are template gestures only
+      # the product's provider can rule on. Pure type and capability checks over
+      # kit objects, so the whole rule set — including the guard that keeps
+      # everything but a New Tag out of the protected Tags folder — is testable
+      # without a workspace, an INI store, or a loaded provider bundle.
+      - WPS/ShellObjects/ObjectDropRules.swift
+      # How a container's children are ordered: the persisted key vocabulary,
+      # the resolution chain (persisted key → the class's declared
+      # `defaultSort` column → manual), the comparator shared with the Details
+      # view, and the Sort page's attribute list.
+      - WPS/ShellObjects/ObjectSortRules.swift
+      # The dependency-free half of the Calendar View: the inclusion-list
+      # payload and its tolerant decode, the colour palette and its
+      # process-stable fallback, and the computed label contrast.
+      - WPS/ShellObjects/WPCalendarViewModel.swift
+      - WPS/ShellObjects/WPCalendarView.swift
+      # The pure layout engine and pane routing: the minute scale, cluster
+      # packing with right-expansion, the all-day band, day clipping and the
+      # now line. The canvas is view code and is owner-verified.
+      - WPS/UI/ContainerWindow/CalendarDayLayout.swift
+      # The multi-day half: which days each mode shows, how an arrow pages, the
+      # shared column geometry three views must agree on, and the sidebar month
+      # grid.
+      - WPS/UI/ContainerWindow/CalendarRangeLayout.swift
+      # Cache-first-always-revalidate, driven through fake fetch closures: the
+      # immediate cached answer, the single update callback, per-account
+      # failure isolation with cache retention, and coalescing.
+      - WPS/Calendar/CalendarEventStore.swift
+      # Analysis Objects. The pure half is the payload and its lenient decode,
+      # the filter envelope and its default-exclude verdict parser, the memo
+      # fingerprints, the run counters, the 5 %-rule ETA estimator, and every
+      # status-bar string. The runner comes along too — every collaborator it
+      # has is a `@MainActor` seam protocol, so the whole run lifecycle is
+      # driven here through stubs, the way `DetectionEngine` is.
+      # `WPAnalysisAdapters.swift` is deliberately absent — it holds a
+      # `WorkspaceController`, which the test bundle does not compile.
+      - WPS/Analysis/WPAnalysisModel.swift
+      - WPS/Analysis/WPAnalysis.swift
+      - WPS/Analysis/WPAnalysisRunner.swift
+      # Analysis Reports. The report's identity (the key that layers on top of
+      # the run key and is why editing the Analysis task never re-runs the
+      # filter), the three task-carrying prompts, output extraction, the length
+      # policy, the pane's state machine and its routing rule — plus the HTML
+      # sanitizer, which is the report's actual security boundary.
+      # `AnalysisReportPane.swift` is deliberately absent: it is a web view.
+      - WPS/Analysis/WPAnalysisReport.swift
+      - WPS/Analysis/AnalysisHTMLSanitizer.swift
+      # Frontier Models. The **argv builders** are the reason this is here and
+      # not owner-verified: the whole safety story is "the CLIs are model
+      # gateways, never agents", and that promise is only checkable if a test
+      # can assert on the exact arguments — no `--bare` (it disables the OAuth
+      # auth these accounts are), no `--dangerously-*`, tools off, sandbox
+      # read-only. Alongside them: the CLI output parsers, the probe verdict
+      # rules, the character-based measurement, the registry's default and
+      # account rules, the service's orchestration through a process seam, and
+      # the routing seam the Analysis runner picks per stage.
+      # `FrontierLLMNotebookPage.swift` is deliberately absent: it is view code.
+      - WPS/LLM/FrontierLLMModels.swift
+      - WPS/LLM/FrontierLLMRegistry.swift
+      - WPS/LLM/FrontierLLMService.swift
+      - WPS/Analysis/AnalysisFrontierInference.swift
+      - WPS/LLM/LLMOutputLauncher.swift
+      - WPS/LLM/LocalLLMEnvironment.swift
+      - WPS/LLM/LocalLLMModels.swift
+      # The WarpCenter's pure halves: the shell-side listing rules (what is a
+      # container, what order, what the no-rows states say), the row grouping
+      # that turns a listing into drawn rows, and the hot corner's geometry and
+      # reveal/hide decisions — plus the standalone source, whose `listing(of:)`
+      # plumbing the cascade/open tests exercise over a real temp directory.
+      # `WarpCenterHosting.swift` itself is deliberately absent — it holds a
+      # `WorkspaceController`, which the test bundle does not compile.
+      - WPS/UI/WarpCenterHostingRules.swift
+      - WarpCenter/WarpCenterModel.swift
+      - WarpCenter/WarpCenterMenu.swift
+      - WarpCenter/WarpCenterReveal.swift
+      - WarpCenter/WarpCenterStandaloneSource.swift
+      # Compile the shipped provider into the test bundle as well, so its
+      # native New Folder creation contract is regression-tested directly.
+      - Providers/FileSystemProvider
+    hostApplication: WPS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+    dependencies:
+      - target: WPSKit
+      - sdk: Security.framework
+      - sdk: libsqlite3.tbd

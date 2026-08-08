@@ -1,0 +1,4 @@
+mlx-lm==0.31.3
+transformers==5.12.1
+huggingface_hub==1.22.0
+hf_transfer==0.1.9
